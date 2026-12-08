@@ -241,7 +241,12 @@ const SuperAdminDashboard: React.FC = () => {
         
         // Keep overlay visible so user sees the toast
         await new Promise(resolve => setTimeout(resolve, 2000));
-        
+
+        // A repaired (previously damaged) file may be missing recent data: make sure this is read.
+        if (result.warning) {
+          window.alert(result.warning);
+        }
+
         // Reload the application
         window.location.reload();
       } else {
@@ -577,7 +582,12 @@ const SuperAdminDashboard: React.FC = () => {
         
         // Keep overlay visible so user sees the toast
         await new Promise(resolve => setTimeout(resolve, 2000));
-        
+
+        // A repaired (previously damaged) file may be missing recent data: make sure this is read.
+        if (result.warning) {
+          window.alert(result.warning);
+        }
+
         // Reload the application
         window.location.reload();
       } else {

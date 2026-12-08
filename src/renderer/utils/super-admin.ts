@@ -290,6 +290,7 @@ export const downloadDatabase = async (): Promise<{ success: boolean; error?: st
 export const importDatabase = async (): Promise<{ 
   success: boolean; 
   error?: string;
+  warning?: string;
   summary?: {
     users: number;
     medicines: number;
@@ -334,6 +335,7 @@ export const getAvailableBackups = async (): Promise<DatabaseBackup[]> => {
 export const restoreFromBackup = async (backupPath: string): Promise<{ 
   success: boolean; 
   error?: string;
+  warning?: string;
   summary?: {
     users: number;
     medicines: number;

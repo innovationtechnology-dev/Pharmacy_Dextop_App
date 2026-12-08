@@ -58,21 +58,7 @@ export class Backend {
       this.licenseController = new LicenseController();
       this.superAdminController = new SuperAdminController();
 
-      // Initialize all tables SEQUENTIALLY to avoid SQLite concurrency issues
-      console.log('Initializing database tables...');
-      
-      // Core tables MUST come first
-      await this.authController.initializeTables();
-      await this.superAdminController.initializeTables();
-      await this.licenseController.initializeTables();
-      
-      // Feature tables
-      await this.medicineController.initializeTables();
-      await this.supplierController.initializeTables();
-      await this.customerController.initializeTables();
-      await this.purchaseController.initializeTables();
-      await this.paymentController.initializeTables();
-      await this.saleReturnController.initializeTables();
+      await this.initializeTables();
 
       // Register any additional custom handlers
       this.databaseController.registerCustomHandlers();
@@ -85,6 +71,30 @@ export class Backend {
       console.error('Backend initialization error: ', error);
       throw error;
     }
+  }
+
+  /**
+   * Create missing tables/columns for every feature. Runs at startup, and again after a database
+   * import: an older imported file lacks tables added since (e.g. app_settings), and without this
+   * they would only appear after an app restart.
+   */
+  public async initializeTables(): Promise<void> {
+    if (!this.authController) return; // backend not started yet; startup runs this itself
+    // Initialize all tables SEQUENTIALLY to avoid SQLite concurrency issues
+    console.log('Initializing database tables...');
+    
+    // Core tables MUST come first
+    await this.authController.initializeTables();
+    await this.superAdminController.initializeTables();
+    await this.licenseController.initializeTables();
+    
+    // Feature tables
+    await this.medicineController.initializeTables();
+    await this.supplierController.initializeTables();
+    await this.customerController.initializeTables();
+    await this.purchaseController.initializeTables();
+    await this.paymentController.initializeTables();
+    await this.saleReturnController.initializeTables();
   }
 
   /**

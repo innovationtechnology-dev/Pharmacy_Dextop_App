@@ -2,6 +2,7 @@ import { ipcMain, IpcMainEvent, dialog, BrowserWindow } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { SuperAdminService } from '../services/super-admin.service';
+import { BackupService } from '../services/backup.service';
 
 export class SuperAdminController {
   private superAdminService: SuperAdminService;
@@ -203,15 +204,6 @@ export class SuperAdminController {
     // Handle download database
     ipcMain.on('super-admin-download-database', async (event: IpcMainEvent) => {
       try {
-        // Force WAL checkpoint before downloading to ensure all changes are in the main file
-        try {
-          await this.superAdminService.checkpointDatabase();
-          console.log('WAL checkpoint completed before download');
-        } catch (checkpointError) {
-          console.warn('WAL checkpoint warning:', checkpointError);
-          // Continue with download even if checkpoint fails
-        }
-
         const dbPath = this.superAdminService.getDatabasePath();
         const dbExists = fs.existsSync(dbPath);
 
@@ -248,8 +240,10 @@ export class SuperAdminController {
           return;
         }
 
-        // Copy database file to selected location
-        fs.copyFileSync(dbPath, result.filePath || '');
+        // Write a consistent, self-contained snapshot. A plain file copy of the live database
+        // misses whatever is still in the -wal file and produces a damaged copy
+        // ("database disk image is malformed") that later cannot be imported.
+        await new BackupService().writeCopy(result.filePath || '');
         event.reply('super-admin-download-database-reply', {
           success: true,
           path: result.filePath,

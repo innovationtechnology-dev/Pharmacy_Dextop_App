@@ -1,5 +1,19 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import sqlite3 from 'sqlite3';
 import { getDatabaseConnection } from '../database/database.connection';
+
+/**
+ * All services share ONE SQLite connection. A raw BEGIN/COMMIT on it is visible to every
+ * request, so two overlapping transactions (double-click, two networked terminals) used to
+ * fail with "cannot start a transaction within a transaction" and the loser's ROLLBACK undid
+ * the winner's half-written sale/purchase. withTransaction() runs transactions one at a time,
+ * and statements from outside the active transaction wait until it finishes.
+ * Module-level so every DatabaseService instance shares the same lock.
+ */
+const txContext = new AsyncLocalStorage<number>();
+let txQueue: Promise<void> = Promise.resolve();
+let activeTx: { id: number; done: Promise<void> } | null = null;
+let txSeq = 0;
 
 export class DatabaseService {
   private connection: any;
@@ -12,10 +26,58 @@ export class DatabaseService {
     return this.connection.getDatabase();
   }
 
+  /** Wait while another request's transaction owns the connection. */
+  private async waitForForeignTransaction(): Promise<void> {
+    while (activeTx && txContext.getStore() !== activeTx.id) {
+      // eslint-disable-next-line no-await-in-loop
+      await activeTx.done;
+    }
+  }
+
+  /**
+   * Run `fn` inside BEGIN/COMMIT, rolling back if it throws. Transactions are serialized;
+   * a nested call simply joins the outer transaction.
+   */
+  public async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (activeTx && txContext.getStore() === activeTx.id) {
+      return fn();
+    }
+
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const previous = txQueue;
+    txQueue = previous.then(() => done);
+    await previous;
+    const id = ++txSeq;
+    activeTx = { id, done };
+
+    try {
+      return await txContext.run(id, async () => {
+        await this.execute('BEGIN TRANSACTION');
+        try {
+          const result = await fn();
+          await this.execute('COMMIT');
+          return result;
+        } catch (error) {
+          await this.execute('ROLLBACK').catch((rollbackErr) =>
+            console.error('Rollback failed:', rollbackErr)
+          );
+          throw error;
+        }
+      });
+    } finally {
+      activeTx = null;
+      release();
+    }
+  }
+
   /**
    * Execute a SELECT query and return all results
    */
   public async query(sql: string, params: any[] = []): Promise<any[]> {
+    await this.waitForForeignTransaction();
     return new Promise((resolve, reject) => {
       this.db.all(sql, params, (err, rows) => {
         if (err) {
@@ -32,6 +94,7 @@ export class DatabaseService {
    * Execute a single row query (returns first result)
    */
   public async queryOne(sql: string, params: any[] = []): Promise<any | null> {
+    await this.waitForForeignTransaction();
     return new Promise((resolve, reject) => {
       this.db.get(sql, params, (err, row) => {
         if (err) {
@@ -48,6 +111,7 @@ export class DatabaseService {
    * Execute an INSERT, UPDATE, or DELETE query
    */
   public async execute(sql: string, params: any[] = []): Promise<sqlite3.RunResult> {
+    await this.waitForForeignTransaction();
     return new Promise((resolve, reject) => {
       const MAX_RETRIES = 5;
       const RETRY_DELAY_MS = 500;
@@ -87,6 +151,7 @@ export class DatabaseService {
    * No parameter binding: only pass SQL built from trusted, already-validated values.
    */
   public async executeScript(sql: string): Promise<void> {
+    await this.waitForForeignTransaction();
     return new Promise((resolve, reject) => {
       this.db.exec(sql, (err) => (err ? reject(err) : resolve()));
     });

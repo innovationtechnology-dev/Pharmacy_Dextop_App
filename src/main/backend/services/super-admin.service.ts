@@ -4,6 +4,7 @@ import path from 'path';
 import { getDatabaseService } from './database.service';
 import { getMedicineService } from './medicine.service';
 import { databaseConfig } from '../config/database.config';
+import { salvageDatabase } from '../database/database-salvage';
 
 export interface SuperAdminLoginResult {
   success: boolean;
@@ -560,9 +561,14 @@ export class SuperAdminService {
   }
 
   /**
-   * Validate database schema - checks for all critical tables
+   * Open a database file and check it can actually be used: it opens, it is not damaged,
+   * and it has every table the app needs. Errors are reported as they are instead of being
+   * mistaken for "missing tables". Opens read-write so a -wal file next to it is replayed,
+   * then folds everything into the main file (journal_mode=DELETE) so it is self-contained.
    */
-  private async validateDatabaseSchema(filePath: string): Promise<{ valid: boolean; missingTables: string[] }> {
+  private async prepareImportFile(
+    filePath: string
+  ): Promise<{ ok: true } | { ok: false; damaged?: boolean; error: string }> {
     const requiredTables = [
       'users',
       'medicines',
@@ -572,34 +578,55 @@ export class SuperAdminService {
       'sale_items',
       'purchases',
       'purchase_items',
-      'purchase_payments'
+      'purchase_payments',
     ];
 
     const sqlite3 = require('sqlite3').verbose();
-    const tempDb = new sqlite3.Database(filePath);
-    const missingTables: string[] = [];
-
-    for (const tableName of requiredTables) {
-      const exists = await new Promise<boolean>((resolve) => {
-        tempDb.get(
-          `SELECT name FROM sqlite_master WHERE type='table' AND name='${tableName}'`,
-          (err: any, row: any) => {
-            resolve(!err && !!row);
-          }
-        );
+    let tempDb: any;
+    try {
+      tempDb = await new Promise((resolve, reject) => {
+        const db = new sqlite3.Database(filePath, (err: any) => (err ? reject(err) : resolve(db)));
       });
-
-      if (!exists) {
-        missingTables.push(tableName);
-      }
+    } catch (err: any) {
+      return { ok: false, error: `Could not open the selected file as a database (${err?.message || err}).` };
     }
 
-    await new Promise<void>((resolve) => tempDb.close(() => resolve()));
+    const all = (sql: string): Promise<any[]> =>
+      new Promise((resolve, reject) =>
+        tempDb.all(sql, (err: any, rows: any[]) => (err ? reject(err) : resolve(rows)))
+      );
 
-    return {
-      valid: missingTables.length === 0,
-      missingTables
-    };
+    try {
+      const tables = await all(`SELECT name FROM sqlite_master WHERE type = 'table'`);
+      const names = new Set(tables.map((r: any) => r.name));
+      const missing = requiredTables.filter((t) => !names.has(t));
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          error: `Incompatible database: Missing required tables (${missing.join(', ')})`,
+        };
+      }
+
+      const check = await all('PRAGMA quick_check');
+      const problems = check.map((r: any) => Object.values(r)[0]).filter((v) => v !== 'ok');
+      if (problems.length > 0) {
+        console.error('[import] integrity problems:', problems.slice(0, 20));
+        return {
+          ok: false,
+          damaged: true,
+          error:
+            'The selected database file is damaged ("database disk image is malformed") and could not be repaired.',
+        };
+      }
+
+      await all('PRAGMA wal_checkpoint(TRUNCATE)');
+      await all('PRAGMA journal_mode = DELETE');
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: `The selected database could not be read (${err?.message || err}).` };
+    } finally {
+      await new Promise<void>((resolve) => tempDb.close(() => resolve()));
+    }
   }
 
   /**
@@ -613,53 +640,28 @@ export class SuperAdminService {
     purchases: number;
     payments: number;
   }> {
-    try {
-      const counts = {
-        users: 0,
-        medicines: 0,
-        customers: 0,
-        sales: 0,
-        purchases: 0,
-        payments: 0
-      };
-
-      const userCount = await this.dbService.queryOne('SELECT COUNT(*) as count FROM users');
-      counts.users = (userCount as any)?.count || 0;
-
-      const medicineCount = await this.dbService.queryOne('SELECT COUNT(*) as count FROM medicines');
-      counts.medicines = (medicineCount as any)?.count || 0;
-
-      const customerCount = await this.dbService.queryOne('SELECT COUNT(*) as count FROM customers');
-      counts.customers = (customerCount as any)?.count || 0;
-
-      const salesCount = await this.dbService.queryOne('SELECT COUNT(*) as count FROM sales');
-      counts.sales = (salesCount as any)?.count || 0;
-
-      const purchaseCount = await this.dbService.queryOne('SELECT COUNT(*) as count FROM purchases');
-      counts.purchases = (purchaseCount as any)?.count || 0;
-
-      const paymentCount = await this.dbService.queryOne('SELECT COUNT(*) as count FROM purchase_payments');
-      counts.payments = (paymentCount as any)?.count || 0;
-
-      return counts;
-    } catch (error) {
-      return {
-        users: 0,
-        medicines: 0,
-        customers: 0,
-        sales: 0,
-        purchases: 0,
-        payments: 0
-      };
-    }
+    // Errors propagate on purpose: a database that cannot be counted must not be reported
+    // as a successful import with zero rows.
+    const count = async (table: string): Promise<number> =>
+      ((await this.dbService.queryOne(`SELECT COUNT(*) as count FROM ${table}`)) as any)?.count || 0;
+    return {
+      users: await count('users'),
+      medicines: await count('medicines'),
+      customers: await count('customers'),
+      sales: await count('sales'),
+      purchases: await count('purchases'),
+      payments: await count('purchase_payments'),
+    };
   }
 
   /**
    * Import database file with enhanced validation and verification
    */
-  public async importDatabase(filePath: string): Promise<{ 
-    success: boolean; 
+  public async importDatabase(filePath: string): Promise<{
+    success: boolean;
     error?: string;
+    /** Set when the file had to be repaired: some recent data may be missing. */
+    warning?: string;
     summary?: {
       users: number;
       medicines: number;
@@ -669,98 +671,157 @@ export class SuperAdminService {
       payments: number;
     };
   }> {
+    const currentDbPath = this.getDatabasePath();
+    const stagingPath = `${currentDbPath}.import-staging`;
+    const removeWithSidecars = (p: string) => {
+      for (const f of [p, `${p}-wal`, `${p}-shm`, `${p}-journal`]) {
+        try {
+          fs.rmSync(f, { force: true });
+        } catch (e) {
+          console.error(`Failed to remove ${f}:`, e);
+        }
+      }
+    };
+
     try {
       if (!fs.existsSync(filePath)) {
         return { success: false, error: 'Source file does not exist' };
       }
 
-      // 1. Enhanced Schema Validation
-      const validation = await this.validateDatabaseSchema(filePath);
-      
-      if (!validation.valid) {
-        return { 
-          success: false, 
-          error: `Incompatible database: Missing required tables (${validation.missingTables.join(', ')})` 
-        };
+      // 1. Work on a local copy: the source may sit on a USB stick or read-only location where
+      //    SQLite cannot create its -shm file, and must never be modified. Bring a -wal file
+      //    along if one sits next to it, since it can hold the most recent changes.
+      removeWithSidecars(stagingPath);
+      fs.copyFileSync(filePath, stagingPath);
+      if (fs.existsSync(`${filePath}-wal`)) {
+        fs.copyFileSync(`${filePath}-wal`, `${stagingPath}-wal`);
       }
 
-      // 2. Create Timestamped Backup (using local system time)
-      const currentDbPath = this.getDatabasePath();
+      let prepared = await this.prepareImportFile(stagingPath);
+      let warning: string | undefined;
+      if (!prepared.ok && prepared.damaged) {
+        // Damaged file (usually copied while the app was running, without its -wal file):
+        // rebuild it from every row that can still be read, then check the rebuilt copy.
+        const repairedPath = `${stagingPath}.repaired`;
+        try {
+          const report = await salvageDatabase(require('sqlite3'), stagingPath, repairedPath);
+          console.log('[import] salvage report:', JSON.stringify(report));
+          removeWithSidecars(stagingPath);
+          fs.renameSync(repairedPath, stagingPath);
+          prepared = await this.prepareImportFile(stagingPath);
+          warning =
+            'The selected file was damaged ("database disk image is malformed") and has been repaired. ' +
+            'Everything that could still be read was imported, but the most recent changes were stored in a ' +
+            '"-wal" file that was not copied with it and are missing. Check your latest sales, purchases and ' +
+            'stock counts. To get the complete data, close the app on the source computer (or use Download ' +
+            'Database there) and import that copy instead.';
+        } catch (salvageErr: any) {
+          console.error('[import] salvage failed:', salvageErr);
+          removeWithSidecars(repairedPath);
+        }
+      }
+      if (!prepared.ok) {
+        removeWithSidecars(stagingPath);
+        return { success: false, error: prepared.error };
+      }
+
+      // 2. Timestamped backup of the current database (local time), written while it is still
+      //    open with VACUUM INTO so changes still in its -wal file are included.
       const now = new Date();
       const timestamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}T${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}-${String(now.getSeconds()).padStart(2, '0')}`;
       const timestampedBackupPath = `${currentDbPath}.backup-${timestamp}.bak`;
+      let haveBackup = false;
+      if (fs.existsSync(currentDbPath)) {
+        fs.rmSync(timestampedBackupPath, { force: true });
+        fs.rmSync(`${timestampedBackupPath}-wal`, { force: true });
+        try {
+          await this.dbService.execute('VACUUM INTO ?', [timestampedBackupPath]);
+          haveBackup = true;
+        } catch (vacuumErr) {
+          // VACUUM INTO refuses a damaged database (e.g. one imported by an older build). Keep it
+          // anyway, byte for byte: main file plus its -wal, which a restore brings along.
+          console.warn('Pre-import VACUUM INTO failed, copying the files as they are:', vacuumErr);
+          try {
+            fs.rmSync(timestampedBackupPath, { force: true });
+            fs.copyFileSync(currentDbPath, timestampedBackupPath);
+            if (fs.existsSync(`${currentDbPath}-wal`)) {
+              fs.copyFileSync(`${currentDbPath}-wal`, `${timestampedBackupPath}-wal`);
+            }
+            haveBackup = true;
+          } catch (copyErr) {
+            console.error('Pre-import file copy failed:', copyErr);
+            fs.rmSync(timestampedBackupPath, { force: true });
+            fs.rmSync(`${timestampedBackupPath}-wal`, { force: true });
+          }
+        }
+        if (!haveBackup) {
+          console.error('Pre-import backup failed');
+          removeWithSidecars(stagingPath);
+          return {
+            success: false,
+            error: 'Could not back up the current database, so the import was stopped to protect your data.',
+          };
+        }
+      }
+
       const dbConnection = (require('../database/database.connection')).getDatabaseConnection();
-
-      // Close current connection
       await dbConnection.close();
-
       // Give Windows time to release the file handle
-      await new Promise(resolve => setTimeout(resolve, 1000));
-
-      // Clean up sidecar files (WAL mode leftovers)
-      const walFile = `${currentDbPath}-wal`;
-      const shmFile = `${currentDbPath}-shm`;
-      if (fs.existsSync(walFile)) {
-        try { fs.unlinkSync(walFile); } catch (e) { console.error('Failed to unlink wal file:', e); }
-      }
-      if (fs.existsSync(shmFile)) {
-        try { fs.unlinkSync(shmFile); } catch (e) { console.error('Failed to unlink shm file:', e); }
-      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
 
       try {
-        // Create timestamped backup of current database (if it exists)
-        if (fs.existsSync(currentDbPath)) {
-          fs.copyFileSync(currentDbPath, timestampedBackupPath);
-          
-          // Automatically cleanup old backups, keeping only the 3 most recent
-          this.cleanupOldBackups(3);
-        }
+        removeWithSidecars(currentDbPath);
+        fs.copyFileSync(stagingPath, currentDbPath);
+        removeWithSidecars(stagingPath);
 
-        // Copy new database
-        fs.copyFileSync(filePath, currentDbPath);
-
-        // Reconnect
         await dbConnection.connect();
 
-        // Bring the imported file up to the current medicine schema (gtin column, stock batches)
-        // and repair barcodes written by older builds. Without this, an older database only works
-        // after an app restart, and scan results cached for the previous database would linger.
+        // Bring the imported file up to the current schema for every feature (tables such as
+        // app_settings, new columns, medicine GTIN/stock batches, barcode repair). Without this,
+        // an older database only works after an app restart. Lazy require: backend/index imports
+        // this service's controller.
+        getMedicineService().invalidateBarcodeCache();
         try {
-          const medicineService = getMedicineService();
-          medicineService.invalidateBarcodeCache();
-          await medicineService.initializeTable();
+          await (require('../index') as typeof import('../index')).getBackend().initializeTables();
         } catch (migrationErr) {
-          console.error('Post-import medicine migration failed:', migrationErr);
+          console.error('Post-import schema update failed:', migrationErr);
         }
 
-        // 3. Post-Import Verification - Get summary of imported data
+        // 3. Post-import verification: must be able to read the imported data.
         const summary = await this.getDatabaseSummary();
 
-        return { success: true, summary };
+        if (haveBackup) this.cleanupOldBackups(10);
+        return { success: true, summary, warning };
       } catch (err: any) {
-        console.error('Error during database rotation:', err);
+        console.error('Error during database import:', err);
 
-        // Detailed error for UI
-        let errorMessage = 'Failed to rotate database files';
-        if (err.code === 'EBUSY') {
+        let errorMessage = `Import failed (${err?.message || err}). Your previous database was restored.`;
+        if (err?.code === 'EBUSY') {
           errorMessage = 'Database file is currently in use by another process. Please close all other database tools and try again.';
         }
 
-        // Rollback attempts - restore from timestamped backup
-        if (fs.existsSync(timestampedBackupPath)) {
+        // Roll back to the backup taken above.
+        if (haveBackup && fs.existsSync(timestampedBackupPath)) {
           try {
-            if (fs.existsSync(currentDbPath)) fs.unlinkSync(currentDbPath);
+            await dbConnection.close().catch(() => undefined);
+            removeWithSidecars(currentDbPath);
             fs.copyFileSync(timestampedBackupPath, currentDbPath);
+            if (fs.existsSync(`${timestampedBackupPath}-wal`)) {
+              fs.copyFileSync(`${timestampedBackupPath}-wal`, `${currentDbPath}-wal`);
+            }
             await dbConnection.connect();
           } catch (rollbackErr) {
             console.error('Critical: Rollback failed:', rollbackErr);
           }
+        } else {
+          await dbConnection.connect().catch(() => undefined);
         }
         return { success: false, error: errorMessage };
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error('Import database error:', error);
-      return { success: false, error: 'Database import failed' };
+      removeWithSidecars(stagingPath);
+      return { success: false, error: `Database import failed (${error?.message || error})` };
     }
   }
 
@@ -775,7 +836,9 @@ export class SuperAdminService {
       
       const files = fs.readdirSync(dbDir);
       const backups = files
-        .filter(file => file.startsWith(dbBasename) && file.includes('.backup-'))
+        .filter(file => file.startsWith(dbBasename) && file.includes('.backup-') && file.endsWith('.bak'))
+        // An empty file is a failed backup attempt, never something to restore.
+        .filter(file => fs.statSync(path.join(dbDir, file)).size > 0)
         .map(file => {
           const filePath = path.join(dbDir, file);
           const stats = fs.statSync(filePath);
@@ -840,6 +903,7 @@ export class SuperAdminService {
       for (const backup of toDelete) {
         try {
           fs.unlinkSync(backup.path);
+          fs.rmSync(`${backup.path}-wal`, { force: true });
           deletedCount++;
         } catch (err) {
           console.error(`Failed to delete backup ${backup.filename}:`, err);
